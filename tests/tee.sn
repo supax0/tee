@@ -1,0 +1,44 @@
+// A tee writer gives both writers the same bytes in the same order, and a tee
+// reader writes to its writer what it reads.
+import tee;
+import std.io.util;
+import std.panicking;
+import std.sync.atomic;
+
+// A writer that folds what it is given into one number.
+def fold(place: &atomic_u64, bytes: &vector u8, offset: int, count: int): result int, int {
+    let i: mutable int = 0;
+    while (i < count) {
+        let next: u64 = atomic_u64_load(place, memory_ordering.relaxed()) * 31 % 1000003 + ((*bytes)[(offset + i) as uint] as u64);
+        atomic_u64_store(place, next, memory_ordering.relaxed());
+        i := i + 1;
+    }
+    return result.ok(count);
+}
+
+def expected(bytes: &vector u8): u64 {
+    let place: atomic_u64 = atomic_u64_new(0);
+    match fold(&place, bytes, 0, length(*bytes)) with | result.ok(_) -> { } | result.err(_) -> { assert(false); };
+    return atomic_u64_load(&place, memory_ordering.relaxed());
+}
+
+@@test
+def both_writers_get_every_byte(): unit {
+    let writer: tee_writer<atomic_u64, atomic_u64> = tee_writer_new(atomic_u64_new(0), fold, atomic_u64_new(0), fold);
+    let bytes: vector u8 = [5, 1, 4, 1, 3];
+    match tee_write(&writer, &bytes, 0, 5) with | result.ok(n) -> { assert(n == 5); } | result.err(_) -> { assert(false); };
+    let (first, second): (atomic_u64, atomic_u64) = tee_writer_into_inner(writer);
+    assert(atomic_u64_load(&first, memory_ordering.relaxed()) == expected(&bytes));
+    assert(atomic_u64_load(&second, memory_ordering.relaxed()) == expected(&bytes));
+}
+
+@@test
+def what_is_read_is_copied(): unit {
+    let reader: tee_reader<repeat_source, atomic_u64> = tee_reader_new(repeat(7), repeat_read, atomic_u64_new(0), fold);
+    let buffer: mutable vector u8 = [0, 0, 0, 0];
+    match tee_read(&reader, &mutable buffer, 1, 3) with | result.ok(n) -> { assert(n == 3); } | result.err(_) -> { assert(false); };
+    assert(buffer[0] == 0 && buffer[1] == 7 && buffer[3] == 7);
+    let (_source, copy): (repeat_source, atomic_u64) = tee_reader_into_inner(reader);
+    let read: vector u8 = [7, 7, 7];
+    assert(atomic_u64_load(&copy, memory_ordering.relaxed()) == expected(&read));
+}
